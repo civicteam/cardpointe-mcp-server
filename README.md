@@ -9,6 +9,7 @@ An MCP (Model Context Protocol) server for interacting with the CardPointe Gatew
 - **Profile Management**: Create, retrieve, update, and delete stored payment profiles
 - **Reporting**: Funding and settlement status reports
 - **BIN Lookup**: Card type and issuer information
+- **Read-Only Mode**: Safe production deployment with write operations disabled by default
 
 ## Installation
 
@@ -46,12 +47,27 @@ https://<site>.cardconnect.com/cardconnect/rest/<endpoint>
 
 Set the following environment variables:
 
-| Variable | Description |
-|----------|-------------|
-| `CARDPOINTE_MERCHANT_ID` | Your CardPointe Merchant ID (MID) |
-| `CARDPOINTE_USERNAME` | API username (8-20 characters) - you create this |
-| `CARDPOINTE_PASSWORD` | 20-character auto-generated password from CardPointe portal |
-| `CARDPOINTE_SITE` | Site identifier (e.g., `fts` for production, `fts-uat` for testing) |
+| Variable | Description | Required |
+|----------|-------------|----------|
+| `CARDPOINTE_MERCHANT_ID` | Your CardPointe Merchant ID (MID) | Yes |
+| `CARDPOINTE_USERNAME` | API username (8-20 characters) | Yes |
+| `CARDPOINTE_PASSWORD` | 20-character auto-generated password from CardPointe portal | Yes |
+| `CARDPOINTE_SITE` | Site identifier (e.g., `fts` for production, `fts-uat` for testing) | Yes |
+| `READONLY` | Set to `false` to enable write operations (default: `true`) | No |
+
+## Read-Only Mode
+
+By default, the server runs in **read-only mode** for safety. This blocks all write operations:
+
+| Mode | Blocked Operations | Allowed Operations |
+|------|-------------------|-------------------|
+| Read-only (default) | `authorize_payment`, `manage_transaction`, profile create/update/delete | `inquire`, `manage_reporting`, `bin_lookup`, profile get |
+| Read-write | None | All |
+
+To enable write operations:
+```bash
+export READONLY=false
+```
 
 ## Usage
 
@@ -63,6 +79,7 @@ export CARDPOINTE_MERCHANT_ID="your-merchant-id"
 export CARDPOINTE_USERNAME="your-username"
 export CARDPOINTE_PASSWORD="your-password"
 export CARDPOINTE_SITE="fts-uat"
+export READONLY="false"  # Optional: enable write operations
 
 # Run the server
 npm start
@@ -82,7 +99,8 @@ Add to your `claude_desktop_config.json`:
         "CARDPOINTE_MERCHANT_ID": "your-merchant-id",
         "CARDPOINTE_USERNAME": "your-username",
         "CARDPOINTE_PASSWORD": "your-password",
-        "CARDPOINTE_SITE": "fts-uat"
+        "CARDPOINTE_SITE": "fts-uat",
+        "READONLY": "false"
       }
     }
   }
@@ -91,52 +109,84 @@ Add to your `claude_desktop_config.json`:
 
 ## Available Tools
 
-### Transaction Operations
+### authorize_payment
 
-| Tool | Description |
-|------|-------------|
-| `authorize` | Authorize a payment (optionally capture immediately) |
-| `capture` | Capture a previously authorized transaction |
-| `void` | Void an unsettled transaction |
-| `void_by_order_id` | Void using the original order ID |
-| `refund` | Refund a settled transaction |
+Authorize a credit card payment. Returns a `retref` (retrieval reference) for use with `manage_transaction`.
 
-### Inquiry Operations
+| Parameter | Description | Required |
+|-----------|-------------|----------|
+| `amount` | Amount in cents (e.g., `"1000"` for $10.00) | Yes |
+| `account` | Card number, token, or `profileId/accountId` | Yes |
+| `expiry` | Expiration in MMYY format (not needed for tokens/profiles) | No |
+| `cvv2` | CVV (3-4 digits) | No |
+| `capture` | `"Y"` = capture now (default), `"N"` = authorize only | No |
+| `profile` | `"Y"` = save card as profile for future payments | No |
+| `orderid` | Your order ID for tracking | No |
+| `name`, `address`, `city`, `region`, `country`, `postal` | Billing info for AVS | No |
+| `email`, `phone` | Contact info | No |
+| `ecomind` | `"E"` = e-commerce, `"R"` = recurring, `"T"` = telephone | No |
 
-| Tool | Description |
-|------|-------------|
-| `inquire` | Get transaction status by retref |
-| `inquire_by_order_id` | Get transaction status by order ID |
-| `inquire_merchant` | Get merchant account configuration |
+### manage_transaction
 
-### Profile Management
+Perform post-authorization operations on transactions.
 
-| Tool | Description |
-|------|-------------|
-| `profile_create` | Create a stored payment profile |
-| `profile_get` | Retrieve a stored profile |
-| `profile_update` | Update a stored profile |
-| `profile_delete` | Delete a stored profile |
+| Parameter | Description | Required |
+|-----------|-------------|----------|
+| `action` | `"capture"`, `"void"`, or `"refund"` | Yes |
+| `retref` | Retrieval reference from `authorize_payment` | For capture/refund |
+| `orderid` | Order ID (for void when retref unavailable) | For void (alternative) |
+| `amount` | Amount in cents (omit for full capture/refund) | No |
 
-### Reporting
+### inquire
 
-| Tool | Description |
-|------|-------------|
-| `funding` | Get funding/deposit information |
-| `settlement_status` | Get batch settlement status |
+Query transaction or merchant information.
 
-### Utilities
+| Parameter | Description | Required |
+|-----------|-------------|----------|
+| `action` | `"transaction"` or `"merchant"` | Yes |
+| `retref` | Retrieval reference (for transaction inquiry) | No |
+| `orderid` | Order ID (alternative to retref) | No |
 
-| Tool | Description |
-|------|-------------|
-| `bin_lookup` | Look up card info by BIN |
+### manage_profile
+
+Manage stored payment profiles for recurring/future payments.
+
+| Parameter | Description | Required |
+|-----------|-------------|----------|
+| `action` | `"create"`, `"get"`, `"update"`, or `"delete"` | Yes |
+| `profileid` | Profile ID (required for get/update/delete) | Depends on action |
+| `accountid` | Account ID within profile (required for update) | For update |
+| `account` | Card number or token (required for create) | For create |
+| `expiry` | Expiration MMYY format | No |
+| `name`, `address`, `city`, `region`, `country`, `postal` | Billing info | No |
+| `email`, `phone` | Contact info | No |
+| `defaultacct` | `"Y"` = make default account | No |
+
+### manage_reporting
+
+Get financial reports.
+
+| Parameter | Description | Required |
+|-----------|-------------|----------|
+| `action` | `"funding"` or `"settlement"` | Yes |
+| `date` | Date in MMDD format (e.g., `"0115"` for January 15) | Yes |
+
+### bin_lookup
+
+Look up card info by BIN (first 6-8 digits).
+
+| Parameter | Description | Required |
+|-----------|-------------|----------|
+| `bin` | First 6-8 digits of card number | Yes |
+
+Returns card type, issuer, country, and flags (corporate, prepaid, FSA, GSA).
 
 ## Example Usage
 
 ### Authorize a Payment
 
 ```
-Use the authorize tool with:
+Use the authorize_payment tool with:
 - amount: "1000" (for $10.00)
 - account: "4111111111111111"
 - expiry: "1225"
@@ -147,16 +197,26 @@ Use the authorize tool with:
 
 ```
 Use the inquire tool with:
+- action: "transaction"
 - retref: "123456789012"
 ```
 
 ### Create a Payment Profile
 
 ```
-Use the profile_create tool with:
+Use the manage_profile tool with:
+- action: "create"
 - account: "4111111111111111"
 - expiry: "1225"
 - name: "John Doe"
+```
+
+### Void a Transaction
+
+```
+Use the manage_transaction tool with:
+- action: "void"
+- retref: "123456789012"
 ```
 
 ## Testing
