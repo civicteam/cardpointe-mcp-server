@@ -2,16 +2,14 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type {
   CardPointeClient,
   AuthRequest,
-  CaptureRequest,
-  VoidRequest,
-  RefundRequest,
   ProfileRequest,
   ProfileUpdateRequest,
 } from "./client.js";
 
 type ToolHandler = (
   client: CardPointeClient,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  readonly: boolean
 ) => Promise<CallToolResult>;
 
 function successResult(data: unknown): CallToolResult {
@@ -38,9 +36,37 @@ function errorResult(error: unknown): CallToolResult {
   };
 }
 
-// Transaction Handlers
+function readonlyError(action: string): CallToolResult {
+  return {
+    content: [
+      {
+        type: "text",
+        text: `Error: Action '${action}' is not allowed in read-only mode. Set READONLY=false to enable write operations.`,
+      },
+    ],
+    isError: true,
+  };
+}
 
-export const handleAuthorize: ToolHandler = async (client, args) => {
+function getStatusText(respstat: string): string {
+  switch (respstat) {
+    case "A":
+      return "Approved";
+    case "B":
+      return "Retry";
+    case "C":
+      return "Declined";
+    default:
+      return respstat;
+  }
+}
+
+// Authorize Payment Handler (write-only)
+export const handleAuthorizePayment: ToolHandler = async (client, args, readonly) => {
+  if (readonly) {
+    return readonlyError("authorize_payment");
+  }
+
   try {
     const request: AuthRequest = {
       amount: args.amount as string,
@@ -63,14 +89,7 @@ export const handleAuthorize: ToolHandler = async (client, args) => {
     };
 
     const response = await client.authorize(request);
-
-    // Add helpful interpretation
-    const statusText =
-      response.respstat === "A"
-        ? "Approved"
-        : response.respstat === "B"
-          ? "Retry"
-          : "Declined";
+    const statusText = getStatusText(response.respstat);
 
     return successResult({
       ...response,
@@ -82,286 +101,249 @@ export const handleAuthorize: ToolHandler = async (client, args) => {
   }
 };
 
-export const handleCapture: ToolHandler = async (client, args) => {
+// Manage Transaction Handler (capture, void, refund - all write operations)
+export const handleManageTransaction: ToolHandler = async (client, args, readonly) => {
+  if (readonly) {
+    return readonlyError("manage_transaction");
+  }
+
   try {
-    const request: CaptureRequest = {
-      retref: args.retref as string,
-      amount: args.amount as string | undefined,
-    };
+    const action = args.action as string;
 
-    const response = await client.capture(request);
+    switch (action) {
+      case "capture": {
+        if (!args.retref) {
+          return errorResult("retref is required for capture action");
+        }
+        const response = await client.capture({
+          retref: args.retref as string,
+          amount: args.amount as string | undefined,
+        });
+        const statusText = getStatusText(response.respstat);
+        return successResult({
+          ...response,
+          _status: statusText,
+          _message: `Capture ${statusText.toLowerCase()}: ${response.resptext}`,
+        });
+      }
 
-    const statusText =
-      response.respstat === "A"
-        ? "Approved"
-        : response.respstat === "B"
-          ? "Retry"
-          : "Declined";
+      case "void": {
+        if (!args.retref && !args.orderid) {
+          return errorResult("Either retref or orderid is required for void action");
+        }
 
-    return successResult({
-      ...response,
-      _status: statusText,
-      _message: `Capture ${statusText.toLowerCase()}: ${response.resptext}`,
-    });
+        let response;
+        if (args.retref) {
+          response = await client.void({ retref: args.retref as string });
+        } else {
+          response = await client.voidByOrderId({ orderid: args.orderid as string });
+        }
+        const statusText = getStatusText(response.respstat);
+        return successResult({
+          ...response,
+          _status: statusText,
+          _message: `Void ${statusText.toLowerCase()}: ${response.resptext}`,
+        });
+      }
+
+      case "refund": {
+        if (!args.retref) {
+          return errorResult("retref is required for refund action");
+        }
+        const response = await client.refund({
+          retref: args.retref as string,
+          amount: args.amount as string | undefined,
+        });
+        const statusText = getStatusText(response.respstat);
+        return successResult({
+          ...response,
+          _status: statusText,
+          _message: `Refund ${statusText.toLowerCase()}: ${response.resptext}`,
+        });
+      }
+
+      default:
+        return errorResult(`Unknown action: ${action}. Valid actions are: capture, void, refund`);
+    }
   } catch (error) {
     return errorResult(error);
   }
 };
 
-export const handleVoid: ToolHandler = async (client, args) => {
+// Inquire Handler (all read operations)
+export const handleInquire: ToolHandler = async (client, args, _readonly) => {
   try {
-    const request: VoidRequest = {
-      retref: args.retref as string,
-    };
+    const action = args.action as string;
 
-    const response = await client.void(request);
+    switch (action) {
+      case "transaction": {
+        if (!args.retref && !args.orderid) {
+          return errorResult("Either retref or orderid is required for transaction inquiry");
+        }
 
-    const statusText =
-      response.respstat === "A"
-        ? "Approved"
-        : response.respstat === "B"
-          ? "Retry"
-          : "Declined";
+        let response;
+        if (args.retref) {
+          response = await client.inquire(args.retref as string);
+        } else {
+          response = await client.inquireByOrderId(args.orderid as string);
+        }
 
-    return successResult({
-      ...response,
-      _status: statusText,
-      _message: `Void ${statusText.toLowerCase()}: ${response.resptext}`,
-    });
+        const statusText = getStatusText(response.respstat);
+        return successResult({
+          ...response,
+          _status: statusText,
+          _canVoid: response.voidable === "Y",
+          _canRefund: response.refundable === "Y",
+        });
+      }
+
+      case "merchant": {
+        const response = await client.inquireMerchant();
+        return successResult(response);
+      }
+
+      default:
+        return errorResult(`Unknown action: ${action}. Valid actions are: transaction, merchant`);
+    }
   } catch (error) {
     return errorResult(error);
   }
 };
 
-export const handleVoidByOrderId: ToolHandler = async (client, args) => {
+// Manage Profile Handler (mixed: get=read, create/update/delete=write)
+export const handleManageProfile: ToolHandler = async (client, args, readonly) => {
   try {
-    const response = await client.voidByOrderId({
-      orderid: args.orderid as string,
-    });
+    const action = args.action as string;
 
-    const statusText =
-      response.respstat === "A"
-        ? "Approved"
-        : response.respstat === "B"
-          ? "Retry"
-          : "Declined";
+    // Write actions blocked in readonly mode
+    const writeActions = ["create", "update", "delete"];
+    if (readonly && writeActions.includes(action)) {
+      return readonlyError(`manage_profile:${action}`);
+    }
 
-    return successResult({
-      ...response,
-      _status: statusText,
-      _message: `Void by order ID ${statusText.toLowerCase()}: ${response.resptext}`,
-    });
+    switch (action) {
+      case "create": {
+        if (!args.account) {
+          return errorResult("account is required for create action");
+        }
+        const request: ProfileRequest = {
+          account: args.account as string,
+          expiry: args.expiry as string | undefined,
+          name: args.name as string | undefined,
+          address: args.address as string | undefined,
+          city: args.city as string | undefined,
+          region: args.region as string | undefined,
+          country: args.country as string | undefined,
+          postal: args.postal as string | undefined,
+          email: args.email as string | undefined,
+          phone: args.phone as string | undefined,
+          defaultacct: args.defaultacct as "Y" | "N" | undefined,
+          profileid: args.profileid as string | undefined,
+        };
+        const response = await client.profileCreate(request);
+        const statusText = getStatusText(response.respstat);
+        return successResult({
+          ...response,
+          _status: statusText,
+          _message: `Profile create ${statusText.toLowerCase()}: ${response.resptext}`,
+        });
+      }
+
+      case "get": {
+        if (!args.profileid) {
+          return errorResult("profileid is required for get action");
+        }
+        const response = await client.profileGet(
+          args.profileid as string,
+          args.accountid as string | undefined
+        );
+        return successResult(response);
+      }
+
+      case "update": {
+        if (!args.profileid || !args.accountid) {
+          return errorResult("profileid and accountid are required for update action");
+        }
+        const request: ProfileUpdateRequest = {
+          profileid: args.profileid as string,
+          accountid: args.accountid as string,
+          expiry: args.expiry as string | undefined,
+          name: args.name as string | undefined,
+          address: args.address as string | undefined,
+          city: args.city as string | undefined,
+          region: args.region as string | undefined,
+          country: args.country as string | undefined,
+          postal: args.postal as string | undefined,
+          defaultacct: args.defaultacct as "Y" | "N" | undefined,
+        };
+        const response = await client.profileUpdate(request);
+        const statusText = getStatusText(response.respstat);
+        return successResult({
+          ...response,
+          _status: statusText,
+          _message: `Profile update ${statusText.toLowerCase()}: ${response.resptext}`,
+        });
+      }
+
+      case "delete": {
+        if (!args.profileid) {
+          return errorResult("profileid is required for delete action");
+        }
+        const response = await client.profileDelete(
+          args.profileid as string,
+          args.accountid as string | undefined
+        );
+        return successResult({
+          ...response,
+          _message: args.accountid
+            ? `Account ${args.accountid} deleted from profile`
+            : `Profile ${args.profileid} deleted`,
+        });
+      }
+
+      default:
+        return errorResult(`Unknown action: ${action}. Valid actions are: create, get, update, delete`);
+    }
   } catch (error) {
     return errorResult(error);
   }
 };
 
-export const handleRefund: ToolHandler = async (client, args) => {
+// Manage Reporting Handler (all read operations)
+export const handleManageReporting: ToolHandler = async (client, args, _readonly) => {
   try {
-    const request: RefundRequest = {
-      retref: args.retref as string,
-      amount: args.amount as string | undefined,
-    };
+    const action = args.action as string;
+    const date = args.date as string;
 
-    const response = await client.refund(request);
+    if (!date) {
+      return errorResult("date is required");
+    }
 
-    const statusText =
-      response.respstat === "A"
-        ? "Approved"
-        : response.respstat === "B"
-          ? "Retry"
-          : "Declined";
+    switch (action) {
+      case "funding": {
+        const response = await client.funding(date);
+        return successResult(response);
+      }
 
-    return successResult({
-      ...response,
-      _status: statusText,
-      _message: `Refund ${statusText.toLowerCase()}: ${response.resptext}`,
-    });
+      case "settlement": {
+        const response = await client.settlementStatus(date);
+        return successResult(response);
+      }
+
+      default:
+        return errorResult(`Unknown action: ${action}. Valid actions are: funding, settlement`);
+    }
   } catch (error) {
     return errorResult(error);
   }
 };
 
-// Inquiry Handlers
-
-export const handleInquire: ToolHandler = async (client, args) => {
+// BIN Lookup Handler (read operation)
+export const handleBinLookup: ToolHandler = async (client, args, _readonly) => {
   try {
-    const response = await client.inquire(args.retref as string);
-
-    const statusText =
-      response.respstat === "A"
-        ? "Approved"
-        : response.respstat === "B"
-          ? "Retry"
-          : "Declined";
-
-    return successResult({
-      ...response,
-      _status: statusText,
-      _canVoid: response.voidable === "Y",
-      _canRefund: response.refundable === "Y",
-    });
-  } catch (error) {
-    return errorResult(error);
-  }
-};
-
-export const handleInquireByOrderId: ToolHandler = async (client, args) => {
-  try {
-    const response = await client.inquireByOrderId(args.orderid as string);
-
-    const statusText =
-      response.respstat === "A"
-        ? "Approved"
-        : response.respstat === "B"
-          ? "Retry"
-          : "Declined";
-
-    return successResult({
-      ...response,
-      _status: statusText,
-      _canVoid: response.voidable === "Y",
-      _canRefund: response.refundable === "Y",
-    });
-  } catch (error) {
-    return errorResult(error);
-  }
-};
-
-export const handleInquireMerchant: ToolHandler = async (client) => {
-  try {
-    const response = await client.inquireMerchant();
-    return successResult(response);
-  } catch (error) {
-    return errorResult(error);
-  }
-};
-
-// Profile Handlers
-
-export const handleProfileCreate: ToolHandler = async (client, args) => {
-  try {
-    const request: ProfileRequest = {
-      account: args.account as string,
-      expiry: args.expiry as string | undefined,
-      name: args.name as string | undefined,
-      address: args.address as string | undefined,
-      city: args.city as string | undefined,
-      region: args.region as string | undefined,
-      country: args.country as string | undefined,
-      postal: args.postal as string | undefined,
-      email: args.email as string | undefined,
-      phone: args.phone as string | undefined,
-      defaultacct: args.defaultacct as "Y" | "N" | undefined,
-      profileid: args.profileid as string | undefined,
-    };
-
-    const response = await client.profileCreate(request);
-
-    const statusText =
-      response.respstat === "A"
-        ? "Success"
-        : response.respstat === "B"
-          ? "Retry"
-          : "Failed";
-
-    return successResult({
-      ...response,
-      _status: statusText,
-      _message: `Profile ${statusText.toLowerCase()}: ${response.resptext}`,
-    });
-  } catch (error) {
-    return errorResult(error);
-  }
-};
-
-export const handleProfileGet: ToolHandler = async (client, args) => {
-  try {
-    const response = await client.profileGet(
-      args.profileid as string,
-      args.accountid as string | undefined
-    );
-    return successResult(response);
-  } catch (error) {
-    return errorResult(error);
-  }
-};
-
-export const handleProfileUpdate: ToolHandler = async (client, args) => {
-  try {
-    const request: ProfileUpdateRequest = {
-      profileid: args.profileid as string,
-      accountid: args.accountid as string,
-      expiry: args.expiry as string | undefined,
-      name: args.name as string | undefined,
-      address: args.address as string | undefined,
-      city: args.city as string | undefined,
-      region: args.region as string | undefined,
-      country: args.country as string | undefined,
-      postal: args.postal as string | undefined,
-      defaultacct: args.defaultacct as "Y" | "N" | undefined,
-    };
-
-    const response = await client.profileUpdate(request);
-
-    const statusText =
-      response.respstat === "A"
-        ? "Success"
-        : response.respstat === "B"
-          ? "Retry"
-          : "Failed";
-
-    return successResult({
-      ...response,
-      _status: statusText,
-      _message: `Profile update ${statusText.toLowerCase()}: ${response.resptext}`,
-    });
-  } catch (error) {
-    return errorResult(error);
-  }
-};
-
-export const handleProfileDelete: ToolHandler = async (client, args) => {
-  try {
-    const response = await client.profileDelete(
-      args.profileid as string,
-      args.accountid as string | undefined
-    );
-    return successResult({
-      ...response,
-      _message: args.accountid
-        ? `Account ${args.accountid} deleted from profile`
-        : `Profile ${args.profileid} deleted`,
-    });
-  } catch (error) {
-    return errorResult(error);
-  }
-};
-
-// Reporting Handlers
-
-export const handleFunding: ToolHandler = async (client, args) => {
-  try {
-    const response = await client.funding(args.date as string);
-    return successResult(response);
-  } catch (error) {
-    return errorResult(error);
-  }
-};
-
-export const handleSettlementStatus: ToolHandler = async (client, args) => {
-  try {
-    const response = await client.settlementStatus(args.date as string);
-    return successResult(response);
-  } catch (error) {
-    return errorResult(error);
-  }
-};
-
-// Utility Handlers
-
-export const handleBinLookup: ToolHandler = async (client, args) => {
-  try {
+    if (!args.bin) {
+      return errorResult("bin is required");
+    }
     const response = await client.binLookup(args.bin as string);
     return successResult({
       ...response,
@@ -376,19 +358,10 @@ export const handleBinLookup: ToolHandler = async (client, args) => {
 
 // Handler registry
 export const handlers: Record<string, ToolHandler> = {
-  authorize: handleAuthorize,
-  capture: handleCapture,
-  void: handleVoid,
-  void_by_order_id: handleVoidByOrderId,
-  refund: handleRefund,
+  authorize_payment: handleAuthorizePayment,
+  manage_transaction: handleManageTransaction,
   inquire: handleInquire,
-  inquire_by_order_id: handleInquireByOrderId,
-  inquire_merchant: handleInquireMerchant,
-  profile_create: handleProfileCreate,
-  profile_get: handleProfileGet,
-  profile_update: handleProfileUpdate,
-  profile_delete: handleProfileDelete,
-  funding: handleFunding,
-  settlement_status: handleSettlementStatus,
+  manage_profile: handleManageProfile,
+  manage_reporting: handleManageReporting,
   bin_lookup: handleBinLookup,
 };

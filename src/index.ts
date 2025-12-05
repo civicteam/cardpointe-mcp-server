@@ -11,6 +11,7 @@
  * - CARDPOINTE_USERNAME: API username (8-20 characters)
  * - CARDPOINTE_PASSWORD: Auto-generated API password
  * - CARDPOINTE_SITE: Site identifier (e.g., 'fts' for production)
+ * - READONLY: Set to 'true' to restrict to read-only operations (default: true)
  */
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -24,12 +25,24 @@ import { CardPointeClient } from "./client.js";
 import { tools } from "./tools.js";
 import { handlers } from "./handlers.js";
 
+// Parse boolean env var (defaults to true for safety)
+function parseReadonly(): boolean {
+  const value = process.env.READONLY?.toLowerCase();
+  // Only false if explicitly set to 'false' or '0'
+  if (value === "false" || value === "0") {
+    return false;
+  }
+  // Default to true (read-only mode) for safety
+  return true;
+}
+
 // Validate required environment variables
 function getConfig() {
   const merchantId = process.env.CARDPOINTE_MERCHANT_ID;
   const username = process.env.CARDPOINTE_USERNAME;
   const password = process.env.CARDPOINTE_PASSWORD;
   const site = process.env.CARDPOINTE_SITE;
+  const readonly = parseReadonly();
 
   const missing: string[] = [];
   if (!merchantId) missing.push("CARDPOINTE_MERCHANT_ID");
@@ -48,6 +61,7 @@ function getConfig() {
     username: username!,
     password: password!,
     site: site!,
+    readonly,
   };
 }
 
@@ -93,7 +107,7 @@ async function main() {
       };
     }
 
-    return handler(client, args ?? {});
+    return handler(client, args ?? {}, config.readonly);
   });
 
   // Start the server with stdio transport
@@ -104,6 +118,7 @@ async function main() {
   console.error("CardPointe MCP Server started");
   console.error(`Merchant ID: ${config.merchantId}`);
   console.error(`Site: ${config.site}`);
+  console.error(`Mode: ${config.readonly ? "read-only" : "read-write"}`);
 }
 
 main().catch((error) => {
